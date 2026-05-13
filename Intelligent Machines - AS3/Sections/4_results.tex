@@ -1,0 +1,142 @@
+\section{Results and discussion}
+\label{sec:results}
+
+\subsection{Simulator}
+The final policy (\texttt{sac\_dr20\_centre20\_bounds}, trained for
+$3\times10^{5}$ environment steps with $20\%$ domain randomisation, the
+50/50 torque-disturbance protocol, and the reward of \eqref{eq:reward})
+reaches the upright band $|\alpha|<10^{\circ},\,|\dot\alpha|<2\,\text{rad/s}$
+in $0.91\pm 0.02\,\text{s}$ across eight evaluation seeds and remains in
+this band for $90.9\%$ of the $10\,\text{s}$ episode. The per-seed balance
+fraction is uniform at $91\%$ for every seed, indicating an extremely
+consistent learned policy.
+
+For comparison, the classical energy + LQR baseline reaches upright in
+$1.65\,\text{s}$ from the same hanging start and balances for the entire
+episode. Both controllers therefore solve the simulated task; the SAC
+policy reaches upright more quickly because it pumps with smooth
+high-bandwidth voltages from the first sample, while the energy law has
+to ramp up its bang-bang authority through several swings.
+
+A representative simulator trajectory of the trained policy is shown in
+Figure~\ref{fig:sac-sim-trace}. The pendulum is brought to upright in
+approximately $1\,\text{s}$ and balanced for the rest of the episode while
+the arm settles to within a few degrees of $\theta = 0$.
+
+\subsection{Hardware}
+On the real QUBE the trained policy reproduces the simulator behaviour:
+swing-up in $\sim 1$--$2\,\text{s}$ from a hanging start, stable balance
+once upright, and \emph{active} centring of the rotary arm afterwards. With
+the arm-bound, centring, and torque-disturbance terms in the reward, the
+policy no longer drifts off into the mechanical stop the way the earlier
+checkpoints did; it returns to a small neighbourhood of $\theta = 0$ even
+when the natural hardware bias would otherwise drag it sideways. A
+representative trace is shown in Figure~\ref{fig:hardware-trace}.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{Images/hardware_trace.pdf}
+    \caption{Hardware trace of the final policy
+    (\texttt{sac\_dr20\_centre20\_bounds}) over a $13$-second window
+    starting from the policy's first non-zero command. Top: pendulum
+    angle $\alpha$ (blue) settles to upright in $\sim 1\,\text{s}$ and
+    is held there (within $\pm 10^{\circ}$) for $89.6\%$ of the window.
+    The arm angle $\theta$ (orange) is regulated within
+    $[-95^{\circ},+18^{\circ}]$, with the policy actively returning the
+    arm to a small neighbourhood of zero rather than drifting into the
+    mechanical limit. Bottom: motor voltage saturated at the safety
+    cap $V_{\max,\text{hw}} = 3\,\text{V}$ (red dashed lines).}
+    \label{fig:hardware-trace}
+\end{figure}
+
+The principal failure mode that remains on hardware is a transient
+"resonant spin" during swing-up: in a small fraction of trials the
+pendulum enters a continuous-rotation limit cycle and the policy takes
+several seconds to break out of it before catching the upright. The same
+behaviour appears in the simulator with a corresponding probability and
+is a known consequence of the homoclinic orbit being only marginally
+attracting at $E = E_d$. A small manual perturbation of the pendulum
+always breaks the cycle and the policy then catches and balances
+correctly.
+
+\subsection{Reward iterations and the role of intermediate failures}
+The road to the final reward involved several intermediate forms that
+deployed worse than the initial $\{r_{\text{swing}}, r_{\text{lock}},
+-\tanh(\tfrac12\theta^{2})\}$ form (see
+Section~\ref{sec:methodology-sac}). Two failure modes recurred:
+\begin{enumerate}
+    \item \emph{Centring shoves on hardware.} A bounded Gaussian centring
+          bonus weighted at $30$ produced sim policies that balanced
+          perfectly with the arm at $\theta = 0$, but on hardware the
+          policy actively shoved the arm toward centre and the resulting
+          perturbation was large enough that the pendulum fell. The
+          simulated dynamics absorb such shoves; the real plant's
+          actuator latency and unmodelled friction do not.
+    \item \emph{Unobservable additive penalties.} A penalty of the form
+          $-c\,\theta^{2}$ added linearly to the reward seems natural,
+          but the env's observation encoding is $\cos\theta,\sin\theta$
+          which is periodic in $\theta$. Without a $\theta$-limit on the
+          training env the persistent disturbance pushed $\theta$ to
+          $\sim 100\,\text{rad}$ and the unbounded penalty dominated the
+          value function, leading SAC's automatic entropy tuning to run
+          away. The bounded forms used in \eqref{eq:reward} avoid this
+          trap; in particular the soft out-of-bound penalty saturates at
+          $-2$ per step.
+\end{enumerate}
+Figure~\ref{fig:training-curves} compares the reward trajectories of four
+representative training runs: the two early policies that deployed but
+drifted (\texttt{dr20}, \texttt{dr20\_armctr}), the 50/50 torque-disturbance
+intermediate (\texttt{dr20\_torque5050}), and the final
+\texttt{dr20\_centre20\_bounds} policy. The final reward scale is higher
+because the maximum per-step reward grew from $\sim 51$ to $\sim 101$ when
+$r_{\text{centre}}$ was added, not because the policy is dramatically
+better in any other metric.
+
+\subsection{Comparison with the classical baseline}
+\begin{table}[H]
+    \centering
+    \caption{Side-by-side performance of the trained SAC policy and the
+    classical energy + LQR baseline.}
+    \label{tab:comparison}
+    \begin{tabular}{lll}
+        \toprule
+        Metric & SAC (final) & Energy + LQR \\
+        \midrule
+        First upright (sim, mean over 8 seeds) & $0.91\,\text{s}$ & $1.65\,\text{s}$ \\
+        Balance fraction (sim, mean over 8 seeds) & $91\%$ & $\sim 100\%$ \\
+        Hardware swing-up time & $\sim 1$--$2\,\text{s}$ & $\sim 2$--$3\,\text{s}$ \\
+        Hardware drift behaviour & actively centred & centred (LQR's $\theta$ gain) \\
+        Sensitivity to magnetic-coupling detach &
+            high (high-frequency control) & low (smooth bang-bang) \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+The SAC policy is faster on the swing-up because its actor outputs a
+continuous voltage at each step rather than the discrete bang-bang of the
+energy law. The classical baseline produces smoother voltage commands by
+construction (LQR is linear and the energy law's saturation is gentle),
+which is friendlier to the pendulum's magnetic coupling. Conversely, the
+SAC policy generalises to hardware variations that were never explicitly
+identified, by virtue of the $20\%$ domain randomisation; the energy +
+LQR controller would have to be re-tuned manually if the plant changed.
+
+\subsection{Limitations and future work}
+The trained policy has been demonstrated on a single physical QUBE; the
+domain-randomisation argument suggests it should transfer to other units
+of the same model, but this has not been verified.
+
+The torque-disturbance protocol is a coarse model of hardware drift; a
+more principled approach would be to identify the actual asymmetric
+forces on the QUBE (e.g.\ from a careful free-response experiment) and
+tailor the disturbance distribution to match. We did not do this because
+the 50/50 mix at $\tau_{\max} = 0.005\,\text{N\,m}$ was already enough
+for active drift correction.
+
+The remaining failure mode -- the occasional resonant spin during
+swing-up -- is fundamental to the homoclinic orbit of the swing-up law
+and would require either an alternative reward (e.g.\ penalising
+hanging more strongly) or an explicit reset of the policy state when
+the arm has rotated more than a full revolution without catching the
+upright. Neither is necessary for the report but both are reasonable
+extensions.

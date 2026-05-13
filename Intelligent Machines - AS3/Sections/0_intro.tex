@@ -1,0 +1,40 @@
+\section{Introduction}
+\label{sec:intro}
+
+The rotary inverted pendulum is the canonical underactuated nonlinear control
+benchmark: an unstable upright equilibrium that has to be reached from a
+stable downward equilibrium using a single actuator on a coupled link. The
+task is conceptually simple, has well-understood classical solutions
+\cite{Aastrom2000,QuanserSwingUp}, and stresses every part of a controller
+-- swing-up energy management, balance under modelling error, sensor noise
+rejection -- in a system that fits on a desk.
+
+This work asks how well a Soft Actor-Critic policy trained purely in
+simulation can replace those classical controllers on real hardware. We use
+the Quanser QUBE-Servo~2 as the physical plant and a Gymnasium environment
+based on the Furuta-pendulum equations of motion as the simulator. The deliverables are
+\begin{enumerate}
+    \item a working classical baseline (Åström-style energy swing-up plus
+          LQR balance) that demonstrates the simulator dynamics admit a
+          stabilising controller;
+    \item an SAC policy, trained in the simulator with $20\%$ domain
+          randomisation, that reaches and balances upright on the simulator
+          across all evaluation seeds;
+    \item a hardware deployment pipeline that bridges encoder conventions,
+          velocity finite-differences, action smoothing and timing alignment
+          well enough that the same SAC policy swings up and balances on the
+          physical QUBE;
+    \item a comparison of the two controllers on hardware and a discussion
+          of where the sim-to-real gap remains.
+\end{enumerate}
+
+The remainder of the report is organised as follows.
+Section~\ref{sec:theory} reviews the rotary-pendulum dynamics, the RL framework, the
+Soft Actor-Critic algorithm, the four sim-to-real techniques we apply, and
+the classical energy-based baseline. Section~\ref{sec:methodology}
+describes the simulator, the SAC training procedure (network, reward, reset
+distribution, domain randomisation), and the hardware deployment pipeline.
+Section~\ref{sec:implementation} reports the implementation details and
+training curves. Section~\ref{sec:results} compares the trained policy and
+the classical baseline on simulator and hardware, and the appendices
+document the source-code repository.

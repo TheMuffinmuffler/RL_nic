@@ -1,0 +1,228 @@
+\section{Theory}
+\label{sec:theory}
+
+\subsection{Rotary inverted pendulum dynamics}
+\label{sec:dynamics}
+
+The Quanser QUBE-Servo~2 is a rotary inverted (Furuta) pendulum: a horizontal arm of
+length $r$ driven by a DC motor, with a free pendulum link of length $L_p$ and mass
+$m_p$ mounted at the tip of the arm. Let $\theta$ denote the arm angle and $\alpha$ the
+pendulum angle, measured so that $\alpha = 0$ corresponds to the upright equilibrium.
+The system has two degrees of freedom but a single actuator (the motor torque on the
+arm), making it underactuated. The state vector is
+\begin{equation}
+    \mathbf{x} = \big[\theta,\;\alpha,\;\dot\theta,\;\dot\alpha\big]^{\!\top}.
+\end{equation}
+
+A free-body diagram of the pendulum link is shown in Figure~\ref{fig:pendulum-fbd}.
+The pivot is accelerated horizontally by the rotary arm with linear acceleration
+$u = r\ddot\theta$, the centre of mass sits at $l = L_p/2$ along the link, and
+gravity $m_p g$ acts at the centre of mass. The angle $\alpha$ is measured from the
+upright vertical, with positive direction as indicated.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=0.5\textwidth]{Images/image.png}
+    \caption{Free-body diagram of the pendulum link. Adapted from
+    \cite{QuanserSwingUp}.}
+    \label{fig:pendulum-fbd}
+\end{figure}
+
+\newpage
+
+Applying the Euler--Lagrange equations with the kinetic and potential energies of the
+arm and pendulum yields the coupled nonlinear equations of motion
+\cite{QuanserSwingUp}
+\begin{align}
+    \big(m_p r^2 + \tfrac{1}{4}m_p L_p^2 - \tfrac{1}{4}m_p L_p^2 \cos^2\!\alpha + J_r\big)\ddot\theta
+    &- \tfrac{1}{2}m_p L_p r \cos\alpha\,\ddot\alpha \nonumber\\
+    + \tfrac{1}{2}m_p L_p^2 \sin\alpha\cos\alpha\,\dot\theta\dot\alpha
+    &+ \tfrac{1}{2}m_p L_p r \sin\alpha\,\dot\alpha^2
+    = \tau - D_r\dot\theta, \label{eq:eom1}\\[4pt]
+    -\tfrac{1}{2}m_p L_p r \cos\alpha\,\ddot\theta
+    + \big(J_p + \tfrac{1}{4}m_p L_p^2\big)\ddot\alpha
+    &- \tfrac{1}{4}m_p L_p^2 \sin\alpha\cos\alpha\,\dot\theta^2 \nonumber\\
+    - \tfrac{1}{2}m_p L_p g \sin\alpha
+    &= -D_p\dot\alpha, \label{eq:eom2}
+\end{align}
+where $J_r,J_p$ are the moments of inertia of the arm and pendulum, $D_r,D_p$ are
+viscous friction coefficients, and $g$ is gravity. The motor torque $\tau$ is generated
+from the input voltage $v_m$ via the standard armature model
+\begin{equation}
+    \tau = \frac{k_t\,(v_m - k_m \dot\theta)}{R_m},
+\end{equation}
+with armature resistance $R_m$, torque constant $k_t$ and back-EMF constant $k_m$.
+
+Linearising \eqref{eq:eom1}--\eqref{eq:eom2} about the upright equilibrium
+$\mathbf{x}^* = \mathbf{0}$ gives a fourth-order LTI system whose open-loop poles
+contain an unstable real pair, confirming that the upright is a saddle and that any
+controller -- classical or learned -- has to actively stabilise it. The downward
+equilibrium $\alpha = \pi$ is, by contrast, asymptotically stable and is the natural
+starting state of every episode.
+
+\subsection{Reinforcement learning fundamentals}
+\label{sec:rl-fundamentals}
+
+The control task is cast as a discrete-time Markov decision process (MDP)
+$(\mathcal{S},\mathcal{A},P,r,\gamma)$, where $\mathcal{S}$ is the state space,
+$\mathcal{A}$ the action space, $P(s'\mid s,a)$ the transition kernel,
+$r(s,a)$ the reward function and $\gamma \in [0,1)$ a discount factor
+\cite{SuttonBarto2018}. A stochastic policy $\pi(a\mid s)$ defines a distribution over
+actions; its objective is to maximise the expected discounted return
+\begin{equation}
+    J(\pi) = \mathbb{E}_{\pi}\!\left[\sum_{t=0}^{\infty} \gamma^{t}\, r(s_t,a_t)\right].
+\end{equation}
+The state-value and action-value functions of $\pi$ are
+\begin{equation}
+    V^{\pi}(s) = \mathbb{E}_{\pi}\!\left[\sum_{t=0}^{\infty}\gamma^{t} r_t\,\Big|\,s_0=s\right],
+    \qquad
+    Q^{\pi}(s,a) = \mathbb{E}_{\pi}\!\left[\sum_{t=0}^{\infty}\gamma^{t} r_t\,\Big|\,s_0=s,a_0=a\right],
+\end{equation}
+and satisfy the Bellman equations $Q^{\pi}(s,a) = r(s,a) + \gamma\,\mathbb{E}_{s'}V^{\pi}(s')$.
+
+For the rotary pendulum the state and action spaces are continuous, which rules out
+tabular methods and motivates the use of function approximators (neural networks) for
+both the policy and the value function. Modern actor--critic algorithms maintain a
+policy network $\pi_\phi$ (the \emph{actor}) and one or more critic networks
+$Q_\theta$, updating $\theta$ by Bellman-style regression and $\phi$ by gradient ascent
+on an estimate of $J(\pi_\phi)$.
+
+\paragraph{Observability.}
+The MDP formulation above assumes the agent observes the full state
+$\mathbf{x} = [\theta,\alpha,\dot\theta,\dot\alpha]^{\!\top}$. The QUBE-Servo~2 hardware
+provides only the two encoder angles $(\theta,\alpha)$ directly; the arm rate
+$\dot\theta$ is taken from the motor tachometer, and the pendulum rate $\dot\alpha$ is
+not measured at all. Strictly speaking, the real plant is therefore a partially
+observable MDP (POMDP). We sidestep the full POMDP machinery by reconstructing
+$\dot\alpha$ from successive angle measurements at deployment time, treating the
+augmented observation as a Markov state. The estimator and its limitations are
+discussed in Section~\ref{sec:methodology}.
+
+\subsection{Soft Actor-Critic}
+\label{sec:sac}
+
+Soft Actor-Critic (SAC) \cite{Haarnoja2018SAC} is the off-policy actor--critic
+algorithm we use. It augments the standard RL objective with an entropy bonus,
+\begin{equation}
+    J_{\text{SAC}}(\pi) = \mathbb{E}_{\pi}\!\left[\sum_{t=0}^{\infty}\gamma^{t}\Big(r(s_t,a_t) + \beta\,\mathcal{H}\!\big(\pi(\cdot\mid s_t)\big)\Big)\right],
+\end{equation}
+where $\mathcal{H}[\pi(\cdot\mid s)] = -\mathbb{E}_{a\sim\pi}\!\big[\log\pi(a\mid s)\big]$
+and $\beta>0$ is a temperature parameter that trades off reward and exploration. The
+resulting \emph{soft} action-value function obeys
+\begin{equation}
+    Q^{\pi}(s,a) = r(s,a) + \gamma\,\mathbb{E}_{s'}\!\big[V^{\pi}(s')\big],
+    \qquad
+    V^{\pi}(s) = \mathbb{E}_{a\sim\pi}\!\big[Q^{\pi}(s,a) - \beta\log\pi(a\mid s)\big].
+\end{equation}
+
+In practice SAC stores transitions in a replay buffer $\mathcal{D}$ and trains:
+\begin{itemize}
+    \item Two critic networks $Q_{\theta_1},Q_{\theta_2}$, regressed onto the soft
+          target
+          \begin{equation}
+              y = r + \gamma\Big(\min_{i=1,2} Q_{\bar\theta_i}(s',a') - \beta\log\pi_\phi(a'\mid s')\Big),
+              \quad a'\sim\pi_\phi(\cdot\mid s'),
+          \end{equation}
+          where $\bar\theta_i$ are slowly updated target networks. Taking the minimum
+          of two critics mitigates value overestimation.
+    \item A Gaussian policy $\pi_\phi(a\mid s) = \tanh\!\big(\mu_\phi(s) + \sigma_\phi(s)\,\xi\big)$,
+          $\xi\sim\mathcal{N}(0,I)$, trained with the reparameterised gradient
+          \begin{equation}
+              \nabla_\phi \mathbb{E}_{s\sim\mathcal{D},\,\xi}\!\big[\beta\log\pi_\phi(a\mid s) - \min_{i}Q_{\theta_i}(s,a)\big].
+          \end{equation}
+    \item The temperature $\beta$ itself, tuned automatically to match a target
+          entropy $\bar{\mathcal{H}}$ \cite{Haarnoja2018SACApps}.
+\end{itemize}
+
+The off-policy structure makes SAC sample-efficient, the entropy term encourages
+exploration without ad-hoc noise schedules, and the twin critics with target networks
+keep training stable -- properties that make it a strong default for continuous
+control problems such as the inverted pendulum. Empirically SAC also tends to
+outperform on-policy methods such as PPO on continuous-control benchmarks of similar
+dimensionality \cite{Haarnoja2018SAC}, which together with the sample-efficiency
+argument motivates its use here.
+
+\subsection{Sim-to-real transfer}
+\label{sec:sim2real}
+
+A policy trained only in simulation rarely transfers to hardware unchanged. The
+simulator captures the rigid-body dynamics but ignores effects such as motor
+dead-zone, gear backlash, encoder quantisation, control-loop latency, sensor
+limitations and parameter uncertainty. The resulting performance drop is referred to
+as the \emph{reality gap} \cite{Zhao2020Sim2Real}. Closing it is rarely a single
+intervention; in this work we draw on four complementary techniques, summarised
+below.
+
+\paragraph{(i) System identification.}
+The starting point is to make the simulator's parameters $\xi^{*}$ match the physical
+plant as closely as possible, by fitting nominal datasheet values and a small number
+of free-response and step experiments on the real QUBE. Better identification leaves
+less work for the remaining techniques.
+
+\paragraph{(ii) Domain randomisation.}
+Residual mismatch is handled by training under a distribution
+$p(\xi)$ rather than a single parameter point
+\cite{Tobin2017DR,Peng2018DR}. The objective becomes
+\begin{equation}
+\label{eq:dr-objective}
+    J_{\text{DR}}(\pi) = \mathbb{E}_{\xi\sim p(\xi)}\!\left[J_\xi(\pi)\right],
+\end{equation}
+i.e.\ the policy is optimised for expected performance over the parameter
+distribution. If the real plant lies inside $\mathrm{supp}(p)$, the policy will have
+seen sufficiently similar dynamics during training and is more likely to remain
+stable on hardware. Typical quantities to randomise on a system like the QUBE include
+the pendulum mass $m_p$, link length $L_p$, friction coefficients $D_r,D_p$, motor
+resistance $R_m$, and the actuator dead-zone. The ranges have to be wide enough to
+bracket the true plant but not so wide that the task becomes unlearnable.
+
+\paragraph{(iii) Observation alignment.}
+Because the real plant is partially observable (Section~\ref{sec:rl-fundamentals}),
+the observation seen by the policy at deployment is constructed from the available
+sensors and an estimate of the missing state. The estimator's noise and bias must be
+modelled during training -- otherwise the policy is trained on observations that
+never occur on hardware.
+
+\paragraph{(iv) Timing alignment and action smoothing.}
+Two further effects are routinely overlooked in sim-to-real reports.
+First, the integration timestep $\Delta t$ used during training must match the
+control loop period at deployment; if it does not, the discretised dynamics seen by
+the policy at runtime are different from those it was trained on, even when the
+continuous-time parameters agree. Second, learned policies (especially entropy-driven
+ones such as SAC) tend to produce high-bandwidth control signals that look fine in
+simulation but excite mechanical resonances and waste actuator effort on real
+hardware. A low-pass filter applied to the policy output at deployment removes the
+unrealistic high-frequency content while preserving the swing-up and balance
+dynamics.
+
+The relative emphasis given to each of these four techniques is one of the
+methodological choices of this work and is detailed in Section~\ref{sec:methodology}.
+
+\subsection{Classical baseline: energy-based swing-up}
+\label{sec:astrom-energy}
+
+To validate the simulator and provide a non-RL comparison, we also implement the
+classical Åström--Furuta energy-based swing-up controller \cite{Aastrom2000}.
+Define the pendulum's mechanical energy referenced to the hanging configuration,
+\begin{equation}
+    E = \tfrac{1}{2} J_{\text{pe}}\,\dot\alpha^2 + m_p g l \big(\cos\alpha + 1\big),
+    \qquad
+    J_{\text{pe}} = J_p + m_p l^2,
+\end{equation}
+which is $0$ at hanging and $E_d = 2 m_p g l$ at the upright equilibrium with
+$\dot\alpha = 0$. Take the Lyapunov candidate $V = \tfrac{1}{2}(E - E_d)^2$. Treating
+the pivot horizontal acceleration $u_{\text{pivot}} = r\ddot\theta$ as the control
+input and using the $M_{12}$ coupling term in
+\eqref{eq:eom1}--\eqref{eq:eom2}, one obtains
+\begin{equation}
+    \dot E = m_p l\, u_{\text{pivot}}\, \dot\alpha\, \cos\alpha,
+    \qquad
+    \dot V = (E - E_d)\,\dot E.
+\end{equation}
+Choosing $u_{\text{pivot}} \propto -\,(E - E_d)\,\dot\alpha\,\cos\alpha$ makes
+$\dot V \le 0$ along trajectories, so the pendulum's energy is driven monotonically to
+$E_d$. Once $|\alpha|$ falls inside a small neighbourhood of upright, control hands
+off to a continuous-time LQR feedback computed by linearising
+\eqref{eq:eom1}--\eqref{eq:eom2} about $\mathbf{x}^{*}$. This hybrid controller
+provides both a working swing-up + balance trajectory in the simulator -- proving
+the simulated dynamics are tractable -- and a non-learning reference for the
+results section.

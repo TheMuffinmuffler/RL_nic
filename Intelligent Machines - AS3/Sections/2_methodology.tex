@@ -1,0 +1,357 @@
+\section{Methodology}
+\label{sec:methodology}
+
+This section describes the simulator, the classical baseline that validates it,
+the SAC training procedure (algorithm, network, reward function, reset
+distribution, domain randomisation), and the hardware deployment pipeline that
+converts encoder readings on the real QUBE-Servo~2 into the observation space
+seen by the trained policy. The aim throughout is to keep the simulator and
+deployment pipelines as closely matched as the available sensors allow,
+because every mismatch between training and deployment widens the reality gap.
+
+\subsection{Simulator}
+\label{sec:methodology-sim}
+
+The simulator implements the equations of motion
+\eqref{eq:eom1}--\eqref{eq:eom2} as a Gymnasium environment. The state
+\(\mathbf{x} = [\theta,\alpha,\dot\theta,\dot\alpha]\) is integrated with a
+fixed-step fourth-order Runge--Kutta scheme at
+\(\Delta t = 0.01\,\text{s}\) (100\,Hz), matching the control loop period that the
+prior NTNU group \cite{GroupOne2025} found to be the practical sweet spot for
+both simulator throughput and reliable serial-link latency on the real plant.
+Plant parameters $\xi$ are taken from the Quanser datasheet and refined against
+free-response data; their nominal values are listed in
+Table~\ref{tab:plant-params}.
+
+\begin{table}[H]
+    \centering
+    \caption{Nominal plant parameters of the QUBE-Servo~2 simulator.}
+    \label{tab:plant-params}
+    \begin{tabular}{lll}
+        \toprule
+        Parameter & Symbol & Value \\
+        \midrule
+        Pendulum mass         & $m_p$    & $0.053\,\text{kg}$        \\
+        Pendulum length       & $L_p$    & $0.128\,\text{m}$         \\
+        Arm length            & $r$      & $0.086\,\text{m}$         \\
+        Arm inertia           & $J_r$    & $1.172\times10^{-4}\,\text{kg\,m}^2$ \\
+        Pendulum inertia (COM)& $J_p$    & $2.35\times10^{-5}\,\text{kg\,m}^2$  \\
+        Arm damping           & $D_r$    & $4.0\times10^{-4}\,\text{N\,m\,s/rad}$ \\
+        Pendulum damping      & $D_p$    & $3.0\times10^{-6}\,\text{N\,m\,s/rad}$ \\
+        Motor resistance      & $R_m$    & $8.94\,\Omega$            \\
+        Torque constant       & $k_t$    & $0.0431\,\text{N\,m/A}$   \\
+        Back-EMF constant     & $k_m$    & $0.0431\,\text{V\,s/rad}$ \\
+        Voltage saturation    & $V_{\max}$ & $10\,\text{V}$         \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+The agent's action space is one-dimensional, $a \in [-1,1]$, scaled to
+$v_m = a\,V_{\max}$ before being supplied to the dynamics. The observation space
+is six-dimensional and uses a trigonometric encoding,
+\begin{equation}
+\label{eq:obs}
+    \mathbf{o} = \big[\cos\theta,\,\sin\theta,\,\cos\alpha,\,\sin\alpha,\,\dot\theta,\,\dot\alpha\big]^{\!\top},
+\end{equation}
+which removes the $\pm\pi$ wrap-around discontinuity that a plain
+$(\theta,\alpha)$ encoding would have at the pendulum encoder seam. Episodes
+are 1000 steps (\(10\,\text{s}\)) long; they may also terminate early if a soft
+arm limit \(|\theta|>\theta_{\max}\) is exceeded, although for training we
+disable this limit and let the policy use whatever arm range it needs.
+
+\subsection{Classical baseline: simulator validation}
+\label{sec:methodology-baseline}
+
+Before any RL is attempted we validate the simulator with the classical
+controller of Section~\ref{sec:astrom-energy}: an energy-pumping swing-up that
+hands off to LQR balance once \(|\alpha|<40^{\circ}\) and \(|\dot\alpha|<12\,\text{rad/s}\).
+The pivot-acceleration command is mapped to motor voltage via the DC armature
+model. In our parameter regime the smooth Lyapunov law $u_{\text{pivot}}\propto
+-(E - E_d)\dot\alpha\cos\alpha$ converges to a limit cycle through hanging
+rather than to upright -- the arm's own inertia contaminates the energy
+derivative -- so we instead use a bang-bang voltage saturation in the
+direction of $\dot\alpha\cos\alpha$, gated by $E < E_d - \varepsilon_E$,
+plus a proportional arm-centring term. The handover region is widened to
+$|\alpha|<40^{\circ}$ so the linear feedback can capture a fast pendulum.
+
+This hybrid controller swings up and balances the simulated pendulum from a
+hanging start in \(\sim 1.7\,\text{s}\) and holds upright for the remainder of
+the 25-second episode across all eight evaluation seeds, confirming that the
+simulated dynamics admit a stabilising feedback (Figure~\ref{fig:baseline-trace}).
+The same controller is also the report's non-RL comparison point.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{Images/baseline_trace.pdf}
+    \caption{Classical energy + LQR baseline in simulation. Top: pendulum
+    angle $\alpha$ (blue) and arm angle $\theta$ (orange). Middle: motor
+    voltage $v_m$. Bottom: controller mode (swing-up vs.\ balance). The
+    energy law commands bang-bang $\pm V_{\max}$ until the pendulum's energy
+    matches $E_d$, at which point $|\alpha|$ falls inside the catch zone and
+    the LQR feedback takes over.}
+    \label{fig:baseline-trace}
+\end{figure}
+
+\subsection{SAC training}
+\label{sec:methodology-sac}
+
+\paragraph{Algorithm.}
+We use Soft Actor-Critic \cite{Haarnoja2018SAC} as implemented in
+Stable-Baselines3 \cite{StableBaselines3}, with the entropy temperature tuned
+automatically. SAC was chosen over PPO because the prior NTNU group
+\cite{GroupOne2025} reported that PPO failed to stabilise the QUBE-Servo~2
+inverted pendulum while SAC converged in $\sim270$k environment steps; this
+matches the broader continuous-control literature.
+
+\paragraph{Network and hyperparameters.}
+Both the actor and the twin critics are multilayer perceptrons with two hidden
+layers of 256 units and ReLU activations. The remaining hyperparameters are
+the SB3 defaults:
+\begin{itemize}
+    \item learning rate $3\times10^{-4}$ for actor, critics, and entropy coefficient,
+    \item replay buffer size $3\times10^{5}$ transitions,
+    \item batch size $256$,
+    \item soft target update rate $\tau = 0.005$,
+    \item discount factor $\gamma = 0.99$,
+    \item warm-up of $2000$ random-action steps before training.
+\end{itemize}
+Training is run for $3\times10^{5}$ environment steps for the final policy
+(approximately $16$ minutes on a single CPU core); intermediate development
+runs used $2\times10^{5}$ steps.
+
+\paragraph{Reset distribution.}
+A standard reset that places the pendulum at hanging means SAC has to discover
+the rare swing-up event by entropy-driven exploration before its value
+function can begin to learn from balance. To accelerate learning we sample the
+initial state uniformly:
+\begin{equation}
+    \alpha_0 \sim \mathcal{U}(-\pi,\pi),
+    \qquad
+    \theta_0 \sim \mathcal{U}(-0.5,0.5)\,\text{rad},
+    \qquad
+    \dot\alpha_0 \sim \mathcal{U}(-2,2)\,\text{rad/s},
+\end{equation}
+so that the replay buffer contains balance experience from the very first
+episode. At deployment the pendulum still starts at hanging; the wide reset
+only changes what the policy is exposed to during learning.
+
+\paragraph{Reward function.}
+Reward design dominated the experimental work. The final form, which produces
+a policy that swings up, balances, actively centres the arm and recovers from
+disturbances on the real QUBE, is
+\begin{equation}
+\label{eq:reward}
+\begin{aligned}
+    r(s,a) =\;& \underbrace{\tfrac{1}{2}\big(1 + \cos\alpha\big)}_{r_{\text{swing}}}
+              + \underbrace{80\,\mathrm{e}^{-10\alpha^{2}}\,\mathrm{e}^{-\dot\alpha^{2}}\,b(\theta)}_{r_{\text{lock}}}
+              + \underbrace{20\,\mathrm{e}^{-10\alpha^{2}}\,\mathrm{e}^{-\theta^{2}}}_{r_{\text{centre}}}
+              \\
+            & \;\;-\,0.01\,\dot\alpha^{2}\;-\;0.001\,a^{2}\;+\;p_{\text{out}}(\theta),
+\end{aligned}
+\end{equation}
+with the arm-bound and out-of-bound terms
+\begin{equation}
+    b(\theta) = \mathrm{e}^{-(\theta /(\pi/2))^{4}},
+    \qquad
+    p_{\text{out}}(\theta) = -2\big(1 - \mathrm{e}^{-\max(0,|\theta|-\pi/2)^{2}}\big).
+\end{equation}
+The first term, $r_{\text{swing}}$, is the only positive signal in the
+swing-up regime; it is a smooth function of $\alpha$ alone, ranging from $0$
+at hanging to $1$ at upright. The second, $r_{\text{lock}}$, is a Gaussian
+peak that fires only when the pendulum is upright \emph{and} slow \emph{and}
+the arm is within $\pm \pi/2$ of centre. Without the bound factor $b(\theta)$
+the lock-in is rotationally symmetric in $\theta$, and the policy was observed
+to balance comfortably at extreme arm positions on hardware before drifting
+into the mechanical stop. The third term, $r_{\text{centre}}$, is a Gaussian
+bonus that pulls the arm to $\theta = 0$ once balance has been achieved; its
+weight (20) is bounded above so it cannot dominate the value function during
+swing-up, and its width (1\,rad) gives a meaningful gradient across the entire
+in-bound region. The quadratic terms penalise pendulum velocity and actuator
+effort, both for sim-to-real reasons. Finally $p_{\text{out}}(\theta)$ is a
+bounded soft penalty that becomes active beyond $|\theta| > \pi/2$ and
+saturates at $-2$ per step, ensuring the value function cannot blow up
+during exploration of out-of-bound arm states.
+
+The shape of each component as a function of $\alpha$ and $\theta$ is shown in
+Figure~\ref{fig:reward-landscape}.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{Images/reward_landscape.pdf}
+    \caption{Per-step reward components from \eqref{eq:reward}. Left:
+    $r_{\text{swing}}$ (gradient through the energy valley),
+    $r_{\text{lock}}$ (Gaussian peak at upright) and $r_{\text{centre}}$
+    (centring bonus, vanishes off-upright), plotted against $\alpha$ at
+    $\theta = 0$, $\dot\alpha = 0$. Right: $r_{\text{lock}}$ gated by
+    $b(\theta)$, $r_{\text{centre}}$, and the bounded out-of-bound penalty,
+    plotted against $\theta$ at the upright equilibrium. Vertical dashed
+    lines mark $\pm \pi/2$. The lock-in vanishes outside this window and the
+    out-of-bound penalty saturates at $-2$.}
+    \label{fig:reward-landscape}
+\end{figure}
+
+\paragraph{Reward iterations.}
+Several intermediate forms were tried before \eqref{eq:reward} was settled
+on, and they are worth noting because each failure mode informed the next
+iteration:
+\begin{itemize}
+    \item A coupled lock-in $r_{\text{lock}} \propto \mathrm{e}^{-2\theta^{2}}$
+          caused the policy to give up swinging from hanging because the
+          lock-in could only fire when the arm was already near its origin.
+    \item A bounded Gaussian centring bonus
+          $+30\,\mathrm{e}^{-2\theta^{2}}\mathrm{e}^{-10\alpha^{2}}$ added to a
+          weight-50 lock-in produced policies that balanced perfectly in
+          simulation but actively shoved the arm toward centre on hardware,
+          destabilising the pendulum.
+    \item An additive quadratic centring term $-0.05\,\theta^{2}$ blew up
+          training because the env's observation encoding $\cos\theta,
+          \sin\theta$ is periodic in $\theta$, so $\theta$ as a raw quantity
+          is not directly observable to the policy. With no $\theta$-limit
+          on the training env, the persistent disturbance pushed $\theta$ to
+          $\sim 100\,\text{rad}$ within an episode and the unbounded penalty
+          dominated the value function. The bounded forms in
+          \eqref{eq:reward} avoid this trap.
+\end{itemize}
+
+\paragraph{Domain randomisation.}
+Following the recommendation in \cite{GroupOne2025} that $20\%$ randomisation
+gave the best transfer on the QUBE hardware, every plant parameter
+$\xi_i\in\{m_p,L_p,r,J_r,J_p,D_r,D_p,R_m,k_t,k_m\}$ is independently sampled
+on each episode reset from
+\begin{equation}
+    \xi_i \sim \mathcal{U}\big(0.8\,\xi_i^{*},\,1.2\,\xi_i^{*}\big),
+\end{equation}
+with $\xi^{*}$ the nominal values in Table~\ref{tab:plant-params}. Gravity and
+the encoder cable stiffness are not randomised. Larger ranges (\(\geq 40\%\))
+were tried during development and produced policies that remained stable on
+hardware but with audibly more aggressive control commands -- consistent with
+the prior group's observation that wide DR forces the policy toward overly
+conservative strategies.
+
+\paragraph{Persistent torque disturbance.}
+Multiplicative parameter randomisation alone proved insufficient to teach
+the policy to counteract the slow, asymmetric arm drift observed on the
+real QUBE (motor cogging, bearing friction, encoder cable tension). To
+expose the policy to that exact failure mode during training, we add a
+persistent external torque $\tau_d$ to the arm equation~\eqref{eq:eom1}.
+On each episode reset $\tau_d$ is sampled with probability $p_{\text{dist}}$
+from $\mathcal{U}(-\tau_{\max},+\tau_{\max})$ and held constant for the
+whole episode; with probability $1-p_{\text{dist}}$ it is set to zero. We
+use $\tau_{\max} = 0.005\,\text{N\,m}$ and $p_{\text{dist}} = 0.5$, so half
+the training episodes are clean and half have a constant bias of up to
+$\sim 7\%$ of the pendulum gravity authority. The 50/50 mix is important:
+when every episode was disturbed, the deployed policy over-corrected on
+hardware, where the actual bias is smaller than the sampled training
+disturbance.
+
+\paragraph{Action low-pass filter at training time.}
+We attempted to add a 400\,Hz first-order low-pass on the action inside the
+training environment, mirroring the deployment-side filter described below.
+The resulting policies trained to comparable simulator reward but performed
+\emph{worse} on hardware: the swing-up was weak and the balance unstable.
+The most plausible explanation is that the LPF in training reduces the effective
+control bandwidth the policy plans against, so it learns to rely on
+high-amplitude raw actions that the filter is supposed to smooth -- a phase
+mismatch between the training filter and the deployment filter then exposes
+those raw actions on hardware. We therefore train without an action LPF and
+only filter at deployment.
+
+\subsection{Hardware deployment}
+\label{sec:methodology-deployment}
+
+The trained policy is deployed in a Python control loop that talks to the
+QUBE's onboard Teensy over USB serial at 115200\,baud. The loop reads the two
+encoder angles and the motor RPM, computes a voltage command, and writes it back to
+the motor. Several conversions and filters are necessary to reconcile the
+hardware's sensors and actuators with the observation space the policy was
+trained on \eqref{eq:obs}.
+
+\paragraph{Encoder convention.}
+The hardware pendulum encoder reads $0^{\circ}$ at hanging and $-180^{\circ}$ at
+upright, opposite to the simulator's $\alpha = 0$ upright convention. We
+therefore convert the raw reading $\alpha_{\text{hw}}$ in degrees to the
+simulator's $\alpha$ in radians as
+\begin{equation}
+    \alpha = \mathrm{wrap}\big(\big(180^{\circ} - \alpha_{\text{hw}}\big)\,\pi/180^{\circ}\big),
+\end{equation}
+where $\mathrm{wrap}(\cdot)$ folds the angle into $(-\pi,\pi]$. The arm
+encoder $\theta_{\text{hw}}$ already matches the simulator's sign and is just
+converted to radians. Both conventions were verified against the recorded
+trajectory of the very first hardware test (with the motor disabled) before
+the policy was ever allowed to drive the actuator.
+
+\paragraph{Velocity estimation.}
+The QUBE provides absolute angles but not pendulum angular velocity
+\(\dot\alpha\). We obtain it by finite-differencing successive samples,
+\(\dot\alpha_{\text{raw}}[k] = (\alpha[k] - \alpha[k-1])/\Delta t\), with a
+$\pm\pi$ unwrap fix. Because the Python control loop runs faster than the
+encoder ticks, the raw finite-difference produces large spikes
+($\dot\alpha_{\text{raw}}\sim 10^{3}\,\text{deg/s}$) every time the encoder
+quantum advances. These spikes are unobserved in training and lead to
+out-of-distribution observations that the policy responds to chaotically. We
+suppress them with a first-order low-pass filter,
+\begin{equation}
+    \dot\alpha[k] = \beta\,\dot\alpha[k-1] + (1-\beta)\,\dot\alpha_{\text{raw}}[k],
+    \qquad \beta = 0.85,
+\end{equation}
+applied identically to $\dot\theta$. The filtered velocities are then clipped
+to $\pm 30\,\text{rad/s}$ to match the simulator's observation-space bounds
+before being passed to the policy.
+
+\paragraph{Action smoothing.}
+Even with the policy operating on filtered velocities, its raw output is
+high-bandwidth and produces audible whine on the motor. We apply a
+first-order low-pass to the policy's voltage command,
+\begin{equation}
+    v[k] = v[k-1] + f_c\,\Delta t\,(v_{\text{raw}}[k] - v[k-1]),
+    \qquad f_c = 400\,\text{Hz},
+\end{equation}
+matching the cutoff that \cite{GroupOne2025} reports as the best trade-off
+between actuator wear and balance bandwidth. The filtered command is then
+saturated at $|v|\le V_{\max,\text{hw}}$, where $V_{\max,\text{hw}}$ can be set
+lower than the train-time $V_{\max}=10\,\text{V}$ for safety; we use
+$4\,\text{V}$ in routine experiments and $3\,\text{V}$ when the magnetic
+pendulum coupling is at risk of detaching.
+
+\paragraph{Loop rate and inference cadence.}
+The serial round-trip is faster than the simulator's $\Delta t = 0.01\,\text{s}$
+training period. We therefore rate-limit policy inference to $100\,\text{Hz}$
+matching training; between inferences the loop holds the last action while
+still updating the velocity filter at the higher serial rate.
+
+\paragraph{Startup warm-up.}
+The first finite-difference computed when the program starts is unbounded
+because the encoder zero is taken on the first sample and the LPF state has
+not yet converged. We therefore hold the motor at zero voltage for the first
+50 control samples ($\sim 0.5\,\text{s}$) while the velocity filter settles,
+then engage the policy. Without this warm-up, the policy receives an
+out-of-distribution observation on its first inference and produces a
+saturating command that has been observed to detach the magnetic pendulum
+coupling on hardware.
+
+\paragraph{Voltage cap.}
+A separate voltage saturation $V_{\max,\text{hw}}$ is applied as a final stage
+after the action filter. This is in addition to whatever bound the trained
+policy itself respects through its $\tanh$ output, and provides a deployment-time
+safety override. Lowering $V_{\max,\text{hw}}$ does not improve nominal
+behaviour -- the policy was trained against $V_{\max}=10\,\text{V}$ -- but it
+limits the worst case during early sign-checking and handover testing.
+
+\subsection{Experimental protocol}
+\label{sec:methodology-protocol}
+
+In simulation, every trained policy is evaluated deterministically on eight
+fixed seeds, each starting at hanging $\alpha_0 = \pm\pi$ with small noise.
+For each episode we record (i) the time of first upright,
+defined as the first $k$ at which $|\alpha_k|<10^{\circ}$ and
+$|\dot\alpha_k|<1\,\text{rad/s}$; (ii) the fraction of the 10-second episode
+spent in the same upright band. The mean and standard deviation over the
+eight seeds are reported.
+
+On hardware the same policy is evaluated by manual swing-up tests: the
+pendulum is held hanging until the program engages, then released. We record
+the resulting time series of $(\theta,\alpha,v_m)$ from the deployment-side
+logger and compare to the corresponding simulator trace. Hardware results
+are inevitably qualitative -- a single physical QUBE provides one realisation
+of the parameter distribution, not a sample from it -- so the comparison is
+between simulator means and a small number of hardware runs.

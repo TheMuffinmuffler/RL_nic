@@ -1,0 +1,77 @@
+\section{Implementation}
+\label{sec:implementation}
+
+\textit{(First-draft placeholder. Fill in once final figures are produced.)}
+
+\subsection{Code organisation}
+The simulator, classical baseline, training script and hardware deployment
+all live under a single project tree:
+\begin{itemize}
+    \item \texttt{sim/qube\_env.py} -- Gymnasium environment implementing
+          \eqref{eq:eom1}--\eqref{eq:eom2} with RK4 integration and the
+          reward function \eqref{eq:reward}.
+    \item \texttt{sim/baseline.py} -- the classical energy + LQR controller
+          of Section~\ref{sec:methodology-baseline}.
+    \item \texttt{sim/train.py} -- SAC training entry point, including the
+          domain-randomisation wrapper and uniform reset distribution.
+    \item \texttt{sim/domain\_randomization.py} -- per-episode parameter
+          resampling wrapper.
+    \item \texttt{hardware/QUBE\_PYTHON/control\_rl.py} -- deployment-side
+          control loop with encoder conversion, velocity LPF, action LPF and
+          warm-up.
+\end{itemize}
+
+\subsection{Training}
+A complete SAC training run takes approximately twelve minutes on a single
+CPU core (Apple M-series, single thread). Episode reward climbs through three
+distinct regimes: (i) random exploration with negative reward
+($-10^{3}$ to $0$ over the first $\sim 30$k steps); (ii) discovery of the
+upright lock-in, marked by a discontinuous jump from a few hundred to a few
+thousand reward units; (iii) gradual refinement up to the final value. The
+discovery jump occurs reliably between 30k and 50k steps regardless of seed
+provided the wide reset distribution of Section~\ref{sec:methodology-sac} is
+used.
+
+Figure~\ref{fig:training-curves} compares four reward configurations:
+the two policies that deploy successfully on hardware (\texttt{dr20} and
+\texttt{dr20\_armctr}) and two later iterations with stronger centring rewards
+(\texttt{v10} and \texttt{v11}) that reach higher simulator reward but failed
+in deployment.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{Images/training_curves.pdf}
+    \caption{SAC training curves for four reward configurations. The
+    \texttt{dr20} variant has $r_{\text{swing}}$ and $r_{\text{lock}}$ only;
+    \texttt{dr20\_armctr} adds the soft $-\tanh(\tfrac{1}{2}\theta^{2})$
+    centring penalty of \eqref{eq:reward}. \texttt{v10} ($r_{\text{lock}}=50$,
+    Gaussian centring bonus $r_{\text{centre}}=30$) and \texttt{v11}
+    ($r_{\text{lock}}=80$, $r_{\text{centre}}=5$) reach higher reward in the
+    simulator but, on hardware, the active centring caused either failed
+    swing-up or destabilised balance.}
+    \label{fig:training-curves}
+\end{figure}
+
+A simulator trace of the deployed policy is shown in
+Figure~\ref{fig:sac-sim-trace}: the pendulum reaches upright in
+$\sim 1.0\,\text{s}$ and remains balanced for the rest of the episode.
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{Images/sac_sim_trace.pdf}
+    \caption{Trained SAC policy (\texttt{dr20\_armctr} checkpoint) in
+    simulation. Pendulum and arm angles (top) and motor voltage (bottom)
+    over a single episode starting from hanging.}
+    \label{fig:sac-sim-trace}
+\end{figure}
+
+\subsection{Hardware test setup}
+Hardware experiments are performed on a Quanser QUBE-Servo~2 with the angle
+encoders zeroed at the hanging configuration. The pendulum-arm coupling is
+magnetic; for safety we use a reduced voltage cap (Section~\ref{sec:methodology-deployment}).
+The host runs Python~3.13 with the Stable-Baselines3 SAC checkpoint loaded
+in CPU mode.
+
+\textit{(Insert Figure: photograph of the experimental setup; Figure: hardware
+control-loop block diagram showing encoder $\to$ conversion $\to$ velocity LPF $\to$
+clip $\to$ policy $\to$ action LPF $\to$ saturation $\to$ motor.)}

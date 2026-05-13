@@ -1,0 +1,52 @@
+% Author - Jon Arnt Kårstad, NTNU IMT
+\documentclass{article}
+
+% Importing settings from our file "setup.sty"
+\usepackage{setup}
+
+% Beginning of document
+\begin{document}
+
+% Inserting title page
+\import{./Sections/}{Title}
+
+
+% Defining front matter settings (Norsk: innstillinger for forord m.m.)
+\frontmatter
+
+% Inserting table of contents
+\tableofcontents
+\newpage
+% Inserting list of figures & list of tables
+\listoffigures
+\listoftables
+
+% Defining main matter settings (Norsk: innstillinger for hoveddelen av teksten)
+\mainmatter
+
+% Introduction
+\import{./Sections/}{0_intro}
+
+% Task 1: Analysis and Proposed Solution Methodology
+\import{./Sections/}{1_theory}
+
+% Task 2: Solution Design
+\import{./Sections/}{2_methodology}
+
+% Task 3: Implementation Results
+\import{./Sections/}{3_implementation}
+
+% Conclusion
+\import{./Sections/}{4_results}
+
+%Printing bibliography
+\newpage
+\printbibliography[heading = bibintoc]    % 'bibintoc' inserts our bibliography
+
+% Appendices
+\newpage
+\appendix
+\import{./Sections/}{5_discussion}
+
+% End of document
+\end{document}
